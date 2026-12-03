@@ -679,3 +679,24 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
 }
+
+#[test]
+fn r620_resized_controls_match_580_table_pairs() {
+    for (cmd, size_580, size_620) in [
+        (0x0073_010cu32, 16u32, 20u32),
+        (0x2080_0102, 564, 588),
+        (0x2080_0110, 132, 68),
+        (0x2080_019f, 220, 688),
+        (0x2080_121b, 9240, 10_264),
+        (0x2080_3002, 13_344, 27_704),
+        (0x2080_852e, 528, 1_432),
+        (0x2080_a612, 11_680, 54_352),
+        (0x2080_a618, 8_620, 20_512),
+        (0x2081_0108, 992, 1_376),
+    ] {
+        assert_eq!(control_info(cmd).unwrap().param_size, size_580);
+        assert_eq!(r620_resized_control(cmd), Some(size_620));
+        assert!(control_size_matches(cmd, size_580));
+        assert!(control_size_matches(cmd, size_620));
+    }
+}

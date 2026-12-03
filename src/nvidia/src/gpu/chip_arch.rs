@@ -468,6 +468,13 @@ mod tests {
         let ga100 = profile_for(0x17, 0x0).unwrap();
         assert_eq!(ga100.copy_engine_class, 0xc6b5);
         assert_eq!(ga100.usermode_class, Some(0xc461));
+        let ga104 = profile_for(0x17, 0x4).unwrap();
+        assert_eq!(ga104.compute_class, 0xc7c0);
+        assert_eq!(ga104.three_d_class, 0xc797);
+        assert_eq!(ga104.channel_class, 0xc56f);
+        assert_eq!(ga104.copy_engine_class, 0xc7b5);
+        assert_eq!(ga104.usermode_class, Some(0xc461));
+        assert_eq!(ga104.gsp_firmware, Some("gsp_ga10x.bin"));
         let ga107 = profile_for(0x17, 0x7).unwrap();
         assert_eq!(ga107.compute_class, 0xc7c0);
         assert_eq!(ga107.channel_class, 0xc56f);

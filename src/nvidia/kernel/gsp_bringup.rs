@@ -3502,13 +3502,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
         // Run SEC2 HS Booter Load on Turing (TU10x/TU11x), GA100, GA10x, and AD10x when
         // booter_load firmware is present so SEC2 establishes WPR2 before GSP boots (#74).
-        if let Some(ref booter_fw) = loaded_booter {
-            run_sec2_booter_load(
-                &mut guard,
-                &mut dma,
-                booter_fw.bytes(),
-                wpr_dma.mapping.address,
-            );
+        // Fall back to the bundled booter_load image when no external file is staged.
+        let booter_bytes = loaded_booter.as_ref().map(|fw| fw.bytes()).or_else(|| {
+            nv_rs_core::gpu::gsp_ucode::booters_for(
+                fw_family,
+                nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04,
+            )
+            .map(|(load, _)| load)
+        });
+        if let Some(bytes) = booter_bytes {
+            run_sec2_booter_load(&mut guard, &mut dma, bytes, wpr_dma.mapping.address);
         }
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2) };
 

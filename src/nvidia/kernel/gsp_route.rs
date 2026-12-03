@@ -1594,6 +1594,15 @@ pub(crate) fn pre(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
+    if let Some(res) = forward_r620_resized_control(g, client, object, cmd, params) {
+        return match res {
+            Some(st) => {
+                wr(top, 28, st);
+                Some(0)
+            }
+            None => None,
+        };
+    }
     let r = g.rm_control_with_copyback(client, object, cmd, params);
     trace(
         b"control -> GSP-RM (object, command, size, status)\0",
@@ -1706,6 +1715,163 @@ fn ce_get_caps_v2_gsp(
         u32::from(params[5]),
         0,
     );
+    Some(0)
+}
+
+/// Translates R620 (`620.73.04`) resized RM control buffers into the `580.178.04` layouts expected
+/// by `ga10x_gsp.rs`'s 580 GSP-RM. Returns:
+/// - `None`: caller sent a 580-sized (or non-resized) buffer; proceed with normal GSP forwarding.
+/// - `Some(Some(status))`: handled via GSP-RM with final RM status `status`.
+/// - `Some(None)`: fall back to `nvdriver`'s native R620-aware RM server.
+#[inline(never)]
+fn forward_r620_resized_control(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> Option<Option<u32>> {
+    let r620_len = nv_rs_core::rmapi::server::r620_resized_control(cmd)? as usize;
+    if params.len() != r620_len {
+        return None;
+    }
+    let result = match cmd {
+        // NV2080_CTRL_CMD_GPU_GET_INFO_V2: 588 B (73 entries) <-> 564 B (70 entries).
+        0x2080_0102 => forward_r620_gpu_info_v2(g, client, object, params),
+        // NV2080_CTRL_CMD_GPU_GET_NAME_STRING: 68 B (flags + 64 B) <-> 132 B (flags + 128 B).
+        0x2080_0110 => {
+            let flags = rd(params, 0);
+            let buf = scratch(132);
+            wr(buf, 0, flags);
+            match g.rm_control(client, object, cmd, buf) {
+                Ok(0) => {
+                    fw::copy(&mut params[..68], &buf[..68]);
+                    params[67] = 0;
+                    if flags == 1 {
+                        params[66] = 0;
+                    }
+                    Some(0)
+                }
+                Ok(ST_NOT_SUPPORTED) | Err(_) => None,
+                Ok(st) => Some(st),
+            }
+        }
+        // NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:
+        // 10,264 B (512 * 20 B + 24 B tail @ 0x2800) <-> 9,240 B (512 * 18 B + 24 B tail @ 0x2400).
+        0x2080_121b => {
+            let Ok(mut b) = crate::ga10x_mem::params(9240) else {
+                return Some(None);
+            };
+            let buf = &mut b.get()[..9240];
+            match g.rm_control(client, object, cmd, buf) {
+                Ok(0) => {
+                    fw::zero(params);
+                    for i in 0..512usize {
+                        fw::copy(&mut params[i * 20..i * 20 + 18], &buf[i * 18..i * 18 + 18]);
+                    }
+                    fw::copy(&mut params[0x2800..0x2818], &buf[0x2400..0x2418]);
+                    Some(0)
+                }
+                Ok(ST_NOT_SUPPORTED) | Err(_) => None,
+                Ok(st) => Some(st),
+            }
+        }
+        // NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2 / 0x0073_010c: 20 B <-> 16 B.
+        0x0073_010c => {
+            let buf = scratch(16);
+            fw::copy(buf, &params[..16]);
+            match g.rm_control(client, object, cmd, buf) {
+                Ok(0) => {
+                    fw::zero(params);
+                    fw::copy(&mut params[..16], buf);
+                    Some(0)
+                }
+                Ok(ST_NOT_SUPPORTED) | Err(_) => None,
+                Ok(st) => Some(st),
+            }
+        }
+        // NV2081_CTRL_CMD_BINAPI / LICENSE_QUERY: 1,376 B <-> 992 B.
+        0x2081_0108 => {
+            let buf = scratch(992);
+            fw::copy(buf, &params[..992]);
+            match g.rm_control(client, object, cmd, buf) {
+                Ok(0) => {
+                    fw::zero(params);
+                    fw::copy(&mut params[..992], buf);
+                    Some(0)
+                }
+                Ok(ST_NOT_SUPPORTED) | Err(_) => None,
+                Ok(st) => Some(st),
+            }
+        }
+        // Resized BOARDOBJGRP / multi-entry R620 structs whose internal strides changed in 620:
+        // fall back cleanly to nvdriver's native R620-aware RM handlers instead of misaligning fields.
+        0x2080_019f | 0x2080_3002 | 0x2080_852e | 0x2080_a612 | 0x2080_a618 => None,
+        _ => return None,
+    };
+    trace(
+        b"control R620->580 adapter (object, command, size, status)\0",
+        object,
+        cmd,
+        params.len() as u32,
+        result.unwrap_or(ST_NOT_SUPPORTED),
+    );
+    Some(result)
+}
+
+/// Chunked R620 (588 B, up to 73 entries) -> 580 (564 B, up to 70 entries) adapter for
+/// `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`0x2080_0102`), with per-entry fallback for R620-only indices.
+#[inline(never)]
+fn forward_r620_gpu_info_v2(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    params: &mut [u8],
+) -> Option<u32> {
+    let count = rd(params, 0) as usize;
+    if count == 0 || count > 73 {
+        return Some(ST_INVALID_ARGUMENT);
+    }
+    let mut start = 0usize;
+    while start < count {
+        let n = (count - start).min(70);
+        let buf = scratch(564);
+        wr(buf, 0, n as u32);
+        fw::copy(
+            &mut buf[4..4 + n * 8],
+            &params[4 + start * 8..4 + (start + n) * 8],
+        );
+        match g.rm_control(client, object, 0x2080_0102, buf) {
+            Ok(0) => {
+                fw::copy(
+                    &mut params[4 + start * 8..4 + (start + n) * 8],
+                    &buf[4..4 + n * 8],
+                );
+            }
+            Ok(ST_INVALID_ARGUMENT) => {
+                // Retry one entry at a time so an R620-only GPU info index (>= 0x44)
+                // does not fail the entire batch of valid 580 indices.
+                for i in start..start + n {
+                    let idx = rd(params, 4 + i * 8);
+                    let one = scratch(564);
+                    wr(one, 0, 1);
+                    wr(one, 4, idx);
+                    wr(one, 8, 0);
+                    match g.rm_control(client, object, 0x2080_0102, one) {
+                        Ok(0) => wr(params, 8 + i * 8, rd(one, 8)),
+                        Ok(ST_INVALID_ARGUMENT) if (idx & 0x7fff_ffff) >= 0x44 => {
+                            wr(params, 8 + i * 8, 0);
+                        }
+                        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+                        Ok(st) => return Some(st),
+                    }
+                }
+            }
+            Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+            Ok(st) => return Some(st),
+        }
+        start += n;
+    }
     Some(0)
 }
 

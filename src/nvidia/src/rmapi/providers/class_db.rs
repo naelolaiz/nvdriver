@@ -242,6 +242,7 @@ mod tests {
             ([0x130, 2, 0xa1], 0xc197u32, 0xc1c0u32), // GP102 (P102-100)
             ([0x160, 8, 0xa1], 0xc597u32, 0xc5c0u32), // TU116 (CMP 30HX)
             ([0x170, 2, 0xa1], 0xc797u32, 0xc7c0u32), // GA102 (CMP 90HX)
+            ([0x170, 4, 0xa1], 0xc797u32, 0xc7c0u32), // GA104 (RTX 3070 / CMP 70HX)
             ([0x190, 2, 0xa1], 0xc997u32, 0xc9c0u32), // AD102
         ];
         for (arch, expected_3d, expected_compute) in cases {

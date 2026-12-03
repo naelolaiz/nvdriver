@@ -2652,4 +2652,78 @@ mod tests {
         assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
         assert_eq!(buf[0x7e], 0); // 32-bit BAR0
     }
+
+    #[test]
+    fn ga104_rtx3070_8gib_wpr2_and_sysinfo() {
+        use crate::gpu::chip_arch::BootId;
+        use crate::gpu::gsp_boot::GspFirmwareChipFamily;
+        use crate::gpu::gsp_image::{signature_section_name, GspFwRelease};
+        use crate::gpu::gsp_ucode;
+
+        let id = BootId::from_pmc_boot(0x1740_00a1, 0x1740_00a1);
+        let family = GspFirmwareChipFamily::from_boot_id(&id);
+        assert_eq!(family, GspFirmwareChipFamily::Ga10x);
+        assert!(gsp_ucode::bootloader_for(family).is_some());
+        assert!(gsp_ucode::booters_for(family, GspFwRelease::V580_178_04).is_some());
+
+        let profile = id.profile().expect("GA104 profile");
+        assert_eq!(profile.boot42_arch, 0x17);
+        assert_eq!(profile.boot42_impl, 0x4);
+        assert_eq!(profile.compute_class, 0xc7c0);
+        assert_eq!(profile.three_d_class, 0xc797);
+        assert_eq!(profile.channel_class, 0xc56f);
+        assert_eq!(profile.copy_engine_class, 0xc7b5);
+        assert_eq!(profile.usermode_class, Some(0xc461));
+        assert_eq!(profile.gsp_firmware, Some("gsp_ga10x.bin"));
+        assert_eq!(
+            signature_section_name(&profile, false),
+            Some(".fwsignature_ga10x")
+        );
+
+        // Desktop GA104 RTX 3070 (8 GiB VRAM).
+        let mut l = fb_layout_for_family(8192, 0, true).unwrap();
+        assert_eq!(l.fb_size, 8192u64 << 20);
+        assert_eq!(l.vga_addr, (8192u64 << 20) - 0x10_0000);
+        assert_eq!(l.frts_addr, l.vga_addr - 0x10_0000);
+
+        let boot_len = gsp_ucode::bootloader_for(family).unwrap().image.len() as u64;
+        l.place_wpr2(boot_len, 74_985_472, false).unwrap();
+        assert!(l.nonwpr_addr < l.wpr2_addr);
+        assert!(l.wpr2_addr < l.heap_addr);
+        assert!(l.heap_addr + l.heap_size <= l.elf_addr);
+        assert!(l.elf_addr + l.elf_size <= l.boot_addr);
+        assert!(l.boot_addr + l.boot_size <= l.frts_addr);
+        assert_eq!(l.wpr2_addr + l.wpr2_size, l.frts_addr + l.frts_size);
+        assert!(l.nonwpr_addr > (7500u64 << 20));
+
+        // EVGA RTX 3070 (10de:2484, subsystem 3842:3755, BDF 0000:0a:00.0).
+        let mut buf = vec![0u8; SYSTEM_INFO_BYTES];
+        let s = SystemInfo {
+            bar0: 0xf600_0000,
+            bar1: 0xd000_0000,
+            bar3: 0xe000_0000,
+            io: 0xe000,
+            bdf: 0x0a00,
+            pci_config_mirror_base: 0x08_8000,
+            pci_config_mirror_size: 0x1000,
+            vendor: 0x10de,
+            device: 0x2484,
+            subsystem_vendor: 0x3842,
+            subsystem_device: 0x3755,
+            revision: 0xa1,
+            behind_bridge: true,
+            flr_supported: true,
+            bar0_64b: false,
+            is_passthru: false,
+            link_cap: 0x0043_f104,
+            host_page_size: 4096,
+            ..SystemInfo::default()
+        };
+        write_system_info(&mut buf, &s).unwrap();
+        assert_eq!(rd16(&buf, 0x58).unwrap(), 0x10de);
+        assert_eq!(rd16(&buf, 0x5a).unwrap(), 0x2484);
+        assert_eq!(rd16(&buf, 0x5c).unwrap(), 0x3842);
+        assert_eq!(rd16(&buf, 0x5e).unwrap(), 0x3755);
+        assert_eq!(rd32(&buf, 0x60).unwrap(), 0xa1);
+    }
 }
