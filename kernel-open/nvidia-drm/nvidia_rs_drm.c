@@ -62,7 +62,9 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
+#include <linux/dma-fence-chain.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_syncobj.h>
 #include <drm/drm_vblank.h>
 
 #ifdef NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
@@ -126,6 +128,8 @@ MODULE_PARM_DESC(compat_drm_name,
 #define DRM_NVIDIA_SEMSURF_FENCE_WAIT               0x16
 #define DRM_NVIDIA_SEMSURF_FENCE_ATTACH             0x17
 #define DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID           0x18
+#define DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT  0x1d
+#define DRM_NVIDIA_SYNCOBJ_GET_SYNCFD               0x1e
 
 #define NV_GEM_ALLOC_NO_SCANOUT                     (1U << 0)
 
@@ -298,6 +302,19 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 	u64 id;
 };
 
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+	u32 fence_context_handle;
+	u32 syncobj_handle;
+	u64 wait_value;
+	u64 syncobj_point;
+};
+
+struct drm_nvidia_syncobj_get_syncfd_params {
+	u32 syncobj_handle;
+	s32 fd;
+	u64 point;
+};
+
 #define DRM_IOCTL_NVIDIA_GET_CRTC_CRC32 \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_CRTC_CRC32, \
 		 struct drm_nvidia_get_crtc_crc32_params)
@@ -368,6 +385,12 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 #define DRM_IOCTL_NVIDIA_GET_DRM_FILE_UNIQUE_ID \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID, \
 		 struct drm_nvidia_get_drm_file_unique_id_params)
+#define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+		struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+#define DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SYNCOBJ_GET_SYNCFD, \
+		 struct drm_nvidia_syncobj_get_syncfd_params)
 
 /* =========================================================================
  * Internal Driver Data Structures
@@ -1968,6 +1991,99 @@ out:
 	return ret;
 }
 
+static int nv_rs_ioctl_semsurf_export_to_syncobj_point(struct drm_device *dev,
+						       void *data,
+						       struct drm_file *file_priv)
+{
+	struct drm_nvidia_semsurf_export_to_syncobj_point_params *p = data;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_gem_object *ctx_obj;
+	struct drm_syncobj *syncobj;
+	struct dma_fence_chain *chain;
+	struct dma_fence *fence;
+	int idx, ret = 0;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	if (!modeset || !nv_dev->kms_dev) {
+		drm_dev_exit(idx);
+		return -EOPNOTSUPP;
+	}
+	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
+	if (!ctx_obj) {
+		drm_dev_exit(idx);
+		return -ENOENT;
+	}
+	if (to_nv_gem(ctx_obj)->kind != NV_RS_GEM_FENCE_CTX || !to_nv_gem(ctx_obj)->semsurf) {
+		ret = -EINVAL;
+		goto out_put_ctx;
+	}
+	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
+	if (!syncobj) {
+		ret = -ENOENT;
+		goto out_put_ctx;
+	}
+	chain = dma_fence_chain_alloc();
+	if (!chain) {
+		ret = -ENOMEM;
+		goto out_put_syncobj;
+	}
+	fence = nv_rs_create_semsurf_fence(to_nv_gem(ctx_obj), p->wait_value, 5000U);
+	if (IS_ERR(fence)) {
+		ret = PTR_ERR(fence);
+		dma_fence_chain_free(chain);
+		goto out_put_syncobj;
+	}
+	drm_syncobj_add_point(syncobj, chain, fence, p->syncobj_point);
+	dma_fence_put(fence);
+out_put_syncobj:
+	drm_syncobj_put(syncobj);
+out_put_ctx:
+	drm_gem_object_put(ctx_obj);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static int nv_rs_ioctl_syncobj_get_syncfd(struct drm_device *dev, void *data,
+					  struct drm_file *file_priv)
+{
+	struct drm_nvidia_syncobj_get_syncfd_params *p = data;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct dma_fence *fence = NULL;
+	struct sync_file *sync_file;
+	int idx, fd, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+	if (!modeset || !nv_dev->kms_dev) {
+		drm_dev_exit(idx);
+		return -EOPNOTSUPP;
+	}
+	ret = drm_syncobj_find_fence(file_priv, p->syncobj_handle, p->point, 0, &fence);
+	if (ret) {
+		drm_dev_exit(idx);
+		return ret;
+	}
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		ret = fd;
+		goto out_put_fence;
+	}
+	sync_file = sync_file_create(fence);
+	if (!sync_file) {
+		put_unused_fd(fd);
+		ret = -ENOMEM;
+		goto out_put_fence;
+	}
+	fd_install(fd, sync_file->file);
+	p->fd = fd;
+	ret = 0;
+out_put_fence:
+	dma_fence_put(fence);
+	drm_dev_exit(idx);
+	return ret;
+}
+
 static int nv_rs_ioctl_get_crtc_crc32(struct drm_device *dev, void *data,
 				      struct drm_file *file_priv)
 {
@@ -2179,6 +2295,10 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
 			  nv_rs_ioctl_semsurf_fence_attach, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NVIDIA_GET_DRM_FILE_UNIQUE_ID,
 			  nv_rs_ioctl_get_drm_file_unique_id, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT,
+			  nv_rs_ioctl_semsurf_export_to_syncobj_point, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,
+			  nv_rs_ioctl_syncobj_get_syncfd, DRM_RENDER_ALLOW),
 };
 
 /* =========================================================================

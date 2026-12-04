@@ -715,7 +715,12 @@ impl Ga10xMem {
         }
         self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
         let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
+        let mut r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
+        if r == Err(EIO) {
+            // Retry once after a second BAR1 TLB invalidation (guards against stale BAR1 TLB
+            // immediately after a warm module unload/reload).
+            r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
+        }
         if let Err(e) = r {
             self.wr64(root, old);
             // without the invalidate the GPU may still walk these tables: then they stay allocated
@@ -777,6 +782,7 @@ impl Ga10xMem {
             return Err(EIO);
         }
         self.wr32(va, 0x6a10_2b1a);
+        let _ = self.rd32(va);
         let (mut got, mut flush) = (0u32, 0u32);
         unsafe {
             nv_rs_pci_bar1_read32(pci, 0, &mut got);

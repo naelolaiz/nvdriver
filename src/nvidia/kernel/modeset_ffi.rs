@@ -1204,6 +1204,13 @@ pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: returns the exact 620.73.04
+/// `paramsSize` for `cmd` (0 if out of range or unused).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_param_size_620(cmd: u32) -> u32 {
+    nv_rs_core::nvkms::param_size_620(cmd)
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_alloc_device(

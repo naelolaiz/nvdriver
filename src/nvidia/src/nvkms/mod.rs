@@ -34,6 +34,25 @@ pub const fn param_size_580(cmd: u32) -> u32 {
     }
 }
 
+/// Exact 65-entry 620.73.04 `sizeof(struct NvKms*Params)` table dumped from
+/// stock `nvidia-modeset.ko` (`nvKmsIoctl` `.rodata+0x34180`, 65 entries, stride 72).
+/// Relative to 580.178.04, `NVKMS_IOCTL_CHECK_LUT_NOTIFIER` (old index 13) was removed,
+/// shifting command numbers >= 13 down by 1.
+pub const NVKMS_PARAM_SIZES_620: [u32; 65] = [
+    1440, 8, 172, 44, 20, 96, 37168, 736, 664, 190880, 52, 20, 72, 36, 3104, 20, 152, 16, 16, 12,
+    12, 32, 24, 40, 32, 24, 40, 20, 24, 16, 32, 48, 8, 8, 0, 0, 1196, 8, 8, 32, 28, 32, 36, 12, 12,
+    12, 12, 2568, 1032, 32, 16, 12, 12, 24, 16, 20, 20, 20, 72, 32, 16, 16, 8, 40, 20,
+];
+
+/// Returns the exact stock 620.73.04 `paramsSize` for `cmd` (0 if out of range or unused).
+pub const fn param_size_620(cmd: u32) -> u32 {
+    if (cmd as usize) < NVKMS_PARAM_SIZES_620.len() {
+        NVKMS_PARAM_SIZES_620[cmd as usize]
+    } else {
+        0
+    }
+}
+
 /// Validates `NVKMS_IOCTL_ALLOC_DEVICE` (`cmd = 0`) request parameters.
 pub const fn validate_alloc_device(
     address: u64,
@@ -264,8 +283,10 @@ pub const MAX_SURFACES: usize = 64;
 pub const MAX_SURFACE_GRANTS: usize = 64;
 /// Maximum simultaneous acquired client surface handles.
 pub const MAX_SURFACE_ACQUIRES: usize = 128;
-/// Maximum NVKMS surface width/height in pixels.
+/// Maximum 2D NVKMS surface width/height in pixels.
 pub const MAX_SURFACE_DIM_PX: u32 = 32768;
+/// Maximum 1D `I8` Pitch semaphore/notifier surface width in bytes (e.g. EGL's 512 KiB vblank sem).
+pub const MAX_1D_SURFACE_WIDTH_PX: u32 = 16 * 1024 * 1024;
 /// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
 pub const MAX_SURFACE_FORMAT: u32 = 35;
 
@@ -470,7 +491,13 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if width == 0 || width > MAX_SURFACE_DIM_PX || height == 0 || height > MAX_SURFACE_DIM_PX {
+        let is_1d_i8_pitch = format == 0 && layout == 1 && height == 1;
+        let max_w = if is_1d_i8_pitch {
+            MAX_1D_SURFACE_WIDTH_PX
+        } else {
+            MAX_SURFACE_DIM_PX
+        };
+        if width == 0 || width > max_w || height == 0 || height > MAX_SURFACE_DIM_PX {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -1159,5 +1186,27 @@ mod tests {
         reg.release_file(99);
         assert_eq!(reg.pop_reaped_backing(), 0xdead_beef);
         assert_eq!(reg.pop_reaped_backing(), 0);
+    }
+
+    #[test]
+    fn test_r620_nvkms_table_and_1d_vblank_sem_surface() {
+        assert_eq!(param_size_620(0), 1440);
+        assert_eq!(param_size_620(16), 152);
+        assert_eq!(param_size_620(17), 16);
+        assert_eq!(param_size_620(59), 32);
+        assert_eq!(param_size_620(60), 16);
+        assert_eq!(param_size_620(65), 0);
+
+        let mut reg = SurfaceRegistry::new();
+        // 620.73.04 libEGL_nvidia registers a 512 KiB 1D I8 Pitch surface (524288x1) for vblank sem.
+        let h = reg
+            .register(1, 1, 0, true, 25, 0, 0x80000, 0x80000, 0x80000, 1, 1, 0)
+            .expect("1D I8 pitch semaphore surface must register");
+        assert_ne!(h, 0);
+        // 2D surfaces still enforce MAX_SURFACE_DIM_PX.
+        assert_eq!(
+            reg.register(1, 1, 0, true, 25, 0, 0x80000, 0x100000, 0x80000, 2, 1, 0),
+            Err(EINVAL)
+        );
     }
 }
