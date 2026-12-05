@@ -1764,15 +1764,27 @@ fn forward_r620_resized_control(
                 Ok(st) => Some(st),
             }
         }
-        // NV2081 BINAPI 0x0108: 1,376 B <-> 992 B. Not in NVIDIA's public headers; this assumes
-        // 620 only appended fields after the 580 layout (unverified).
+        // NV2081 BINAPI 0x0108 (GRID/vGPU licensing info; not in NVIDIA's public headers),
+        // reverse-engineered from both consumers in 580.178.04 and 620.73.04: libnvidia-ml
+        // (licensable-features query) and libcuda (reads +0, the string at +1 and tail +8):
+        //   header @0..0x88 (supported u8 @0, featureCount u32 @0x84) and a 16-B tail are
+        //   unchanged; the 3 feature entries @0x88 grow 0x118 -> 0x198 B because 620 inserts a
+        //   char[128] at entry +0x111 (expiry string NVML parses with gmtime when non-empty,
+        //   otherwise it uses the u64 at +0x108). Entry +0..+0x111 is identical.
+        //   580: entries 0x88 + i*0x118, tail @0x3d0..0x3e0
+        //   620: entries 0x88 + i*0x198, tail @0x550..0x560
+        // Both callers zero the buffer and pass no inputs.
         0x2081_0108 => {
             let buf = scratch(992);
-            fw::copy(buf, &params[..992]);
             match g.rm_control(client, object, cmd, buf) {
                 Ok(0) => {
                     fw::zero(params);
-                    fw::copy(&mut params[..992], buf);
+                    fw::copy(&mut params[..0x88], &buf[..0x88]);
+                    for i in 0..3usize {
+                        let (s, d) = (0x88 + i * 0x118, 0x88 + i * 0x198);
+                        fw::copy(&mut params[d..d + 0x111], &buf[s..s + 0x111]);
+                    }
+                    fw::copy(&mut params[0x550..0x560], &buf[0x3d0..0x3e0]);
                     Some(0)
                 }
                 Ok(ST_NOT_SUPPORTED) | Err(_) => None,
@@ -1825,10 +1837,14 @@ fn forward_r620_resized_control(
                 Ok(st) => Some(st),
             }
         }
-        // NV2080 THERMAL 0x2f (844 B <-> 776 B): not in NVIDIA's public headers. Forward the GSP-RM
-        // status (0x56 on GeForce), but never copy data back through an unverified layout.
+        // NV2080 THERMAL 0x2f (844 B <-> 776 B): fan cooler status (libnvidia-ml
+        // cDeviceGetFanSpeed{,Helper}). Not public; reverse engineering of libnvidia-ml shows the
+        // input coolerMask @+4 in both and per-cooler entries of 48 B (580: speed @0xc + i*48)
+        // vs 52 B (620: speed @0x14 + i*52), but not where 620 inserted its fields. Forward the
+        // GSP-RM status (0x56 on GeForce), never copy data back through a guessed layout.
         0x2080_852f => {
             let buf = scratch(776);
+            fw::copy(&mut buf[4..8], &params[4..8]);
             match g.rm_control(client, object, cmd, buf) {
                 Ok(0) | Err(_) => None,
                 Ok(st) => Some(st),
