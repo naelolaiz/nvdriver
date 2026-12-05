@@ -56,6 +56,10 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client,
                                          u32 h_channel, u32 h_ctxdma);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern u32 nv_rs_nvkms_param_size_620(u32 cmd);
+extern u32 nv_rs_nvkms_r620_cmd_to_580(u32 cmd);
+extern int nv_rs_nvkms_validate_alloc_swap_group_620(u64 address, u32 size, u32 head_mask);
+extern int nv_rs_nvkms_validate_vblank_sem_control_surface(u64 file_id, u32 device_handle,
+                                                           u32 surface_handle, u64 surface_offset);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
@@ -211,6 +215,9 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_alloc_ctxdma);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_bind_ctxdma);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_620);
+EXPORT_SYMBOL(nv_rs_nvkms_r620_cmd_to_580);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group_620);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_vblank_sem_control_surface);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);

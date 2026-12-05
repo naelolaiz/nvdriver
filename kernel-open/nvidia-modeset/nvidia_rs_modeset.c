@@ -73,6 +73,10 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 					 u32 h_ctxdma);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
 extern u32 nv_rs_nvkms_param_size_620(u32 cmd);
+extern u32 nv_rs_nvkms_r620_cmd_to_580(u32 cmd);
+extern int nv_rs_nvkms_validate_alloc_swap_group_620(u64 address, u32 size, u32 head_mask);
+extern int nv_rs_nvkms_validate_vblank_sem_control_surface(u64 file_id, u32 device_handle,
+							   u32 surface_handle, u64 surface_offset);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
 					     u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
@@ -2325,6 +2329,8 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_CMD_RELEASE_OWNERSHIP            39u
 #define NV_RS_KMS_CMD_ALLOC_SWAP_GROUP             46u
 #define NV_RS_KMS_CMD_FREE_SWAP_GROUP              47u
+#define NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL    61u
+#define NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL   62u
 #define NV_RS_KMS_CMD_FRAMEBUFFER_CONSOLE_DISABLED 65u
 #define NV_RS_KMS_CMD_MAX                          66u
 #define NV_RS_KMS_VERSION_LEN                      32u
@@ -2334,8 +2340,11 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_MAX_RM_DEVICES                   32u
 #define NV_RS_KMS_MAX_SWAP_GROUPS_PER_FILE         16u
 #define NV_RS_KMS_MAX_VBLANK_SEMS_PER_FILE         32u
-#define NV_RS_KMS_ENABLE_VBLANK_SEM_620_SIZE       32u
-#define NV_RS_KMS_DISABLE_VBLANK_SEM_620_SIZE      16u
+#define NV_RS_KMS_ENABLE_VBLANK_SEM_CONTROL_SIZE   32u
+#define NV_RS_KMS_DISABLE_VBLANK_SEM_CONTROL_SIZE  16u
+#define NV_RS_KMS_ALLOC_DEVICE_620_SIZE            1440u
+#define NV_RS_KMS_ALLOC_SWAP_GROUP_620_SIZE        12u
+#define NV_RS_KMS_ALLOC_SWAP_GROUP_620_REPLY_OFFSET 8u
 #define NV_RS_KMS_MAX_SURFACE_BACKINGS_PER_FILE    64u
 #define NV_RS_KMS_REGISTER_SURFACE_SIZE            152u
 #define NV_RS_KMS_REGISTER_SURFACE_REPLY_OFFSET    144u
@@ -2533,6 +2542,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	u8 *zeros;
 	u32 i;
 	u32 handle = 0;
+	bool is_r620;
 
 	if (!p->address || p->size < NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET + sizeof(head))
 		return -EINVAL;
@@ -2547,7 +2557,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 			return rc;
 	}
 
-	bool is_r620 = (p->size == 1440u) || (req.version_string[0] == '6');
+	is_r620 = p->size == NV_RS_KMS_ALLOC_DEVICE_620_SIZE || req.version_string[0] == '6';
 
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
@@ -2596,18 +2606,23 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		return -ENOMEM;
 	}
 	if (is_r620 && reply_len >= 84u) {
-		/* Exact 620.73.04 NvKmsAllocDeviceReply header & display/layer caps at +624
-		 * captured from live GA104 (RTX 3070) stock 620.73.04 nvidia-modeset.ko:
-		 * +0 status, +4 deviceHandle, +8 numHeads, +12 numDisps, +16 dispHandles[0],
-		 * +48..+120 device/pitch/cursor/validLayer caps,
-		 * +128+80*i layerCaps[0..7] (incl. supportedSurfaceMemoryFormats=0xffffefff),
-		 * +760..+788 syncpt/pageKind/vblankSemControl caps. */
+		/* 620.73.04 NvKmsAllocDeviceReply (at +624) device capabilities captured from
+		 * stock 620.73.04 nvidia-modeset.ko on GA104 (RTX 3070), by reply offset:
+		 * +48 supportsSwapGroups/WarpAndBlend, +52 supportsHeadSurface/validNIsoFormatMask,
+		 * +56 surfaceAlignment, +60..+72 maxWidthInBytes/maxWidthInPixels/
+		 * maxHeightInPixels/maxCursorSize, +76 cursorCompositionCaps,
+		 * +120+80*i layerCaps[i] (ICtCp, composition, supportedSurfaceMemoryFormats @+32,
+		 * ilut @+40, tmo @+60), +760 olutCaps, +780 validLayerRRTransforms/iso/niso IO
+		 * coherency, +786 displayIsGpuL2Coherent/supportsSyncpts/
+		 * supportsIndependentAcqRelSemaphore/supportsVblankSyncObjects.
+		 * The display topology (numHeads, numDisps, dispHandles[], numLayers[]) stays 0,
+		 * matching the 580 reply: this module is headless (QUERY_DISP and the display
+		 * commands reject every disp handle). */
 		static const u32 r620_caps[][2] = {
 			{  48u, 0x00000101u }, {  52u, 0x00000401u }, {  56u, 0x00001000u },
 			{  60u, 0x0007ffc0u }, {  64u, 0x0000ffffu }, {  68u, 0x0000ffffu },
 			{  72u, 0x00000100u }, {  80u, 0x0000003du }, { 100u, 0x00000001u },
-			{ 104u, 0x00000002u }, { 108u, 0x00000002u }, { 112u, 0x00000002u },
-			{ 116u, 0x00000002u }, { 120u, 0x00000001u },
+			{ 120u, 0x00000001u },
 			{ 160u, 0x00000101u }, { 164u, 0x00000001u }, { 168u, 0x00000040u },
 			{ 172u, 0x00000401u }, { 176u, 0x00000001u }, { 180u, 0x00000101u },
 			{ 184u, 0x00000001u }, { 188u, 0x00000040u }, { 192u, 0x00000401u },
@@ -2620,12 +2635,9 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		static const u32 layer_words[8] = {
 			0x3fu, 0x3fu, 0x3fu, 0x3fu, 0x3fu, 0x7u, 0xffffefffu, 0x9u,
 		};
-		u32 r620_hdr[5] = {
+		u32 r620_hdr[2] = {
 			NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS,
 			handle,
-			4u, /* numHeads */
-			1u, /* numDisps */
-			1u, /* dispHandles[0] */
 		};
 		u32 ci, li;
 
@@ -3193,21 +3205,31 @@ static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
 					   const struct nv_rs_kms_ioctl_params *p)
 {
 	u32 req[9] = { 0 }; /* deviceHandle + headMask[8] (36 bytes) */
+	u32 reply_offset = NV_RS_KMS_ALLOC_SWAP_GROUP_REPLY_OFFSET;
 	u32 sg_handle = 0;
 	u32 i;
+	int rc;
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_swap_group_slot *slot = NULL;
 
-	/* 580.178.04 NvKmsAllocSwapGroupParams: 40 bytes (deviceHandle + headMask[8] + reply). */
-	if (!p->address || p->size != NV_RS_KMS_ALLOC_SWAP_GROUP_SIZE)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
-	{
-		int rc = nv_rs_nvkms_validate_alloc_swap_group(p->address, p->size, &req[1]);
-		if (rc)
-			return rc;
+	if (f->is_r620) {
+		/* 620.73.04 NvKmsAllocSwapGroupParams: 12 bytes (deviceHandle + headMask + reply). */
+		if (!p->address || p->size != NV_RS_KMS_ALLOC_SWAP_GROUP_620_SIZE)
+			return -EINVAL;
+		if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, 2 * sizeof(u32)))
+			return -EFAULT;
+		rc = nv_rs_nvkms_validate_alloc_swap_group_620(p->address, p->size, req[1]);
+		reply_offset = NV_RS_KMS_ALLOC_SWAP_GROUP_620_REPLY_OFFSET;
+	} else {
+		/* 580.178.04 NvKmsAllocSwapGroupParams: 40 bytes (deviceHandle + headMask[8] + reply). */
+		if (!p->address || p->size != NV_RS_KMS_ALLOC_SWAP_GROUP_SIZE)
+			return -EINVAL;
+		if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+			return -EFAULT;
+		rc = nv_rs_nvkms_validate_alloc_swap_group(p->address, p->size, &req[1]);
 	}
+	if (rc)
+		return rc;
 
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
@@ -3242,8 +3264,7 @@ static long nv_rs_modeset_alloc_swap_group(struct nv_rs_modeset_file *f,
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address +
-			     NV_RS_KMS_ALLOC_SWAP_GROUP_REPLY_OFFSET,
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + reply_offset,
 			 &sg_handle, sizeof(sg_handle))) {
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->swap_group_handle == sg_handle)
@@ -3308,31 +3329,44 @@ static long nv_rs_modeset_free_swap_group(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
-static long nv_rs_modeset_enable_vblank_sem_control_620(struct nv_rs_modeset_file *f,
-							const struct nv_rs_kms_ioctl_params *p)
+/*
+ * NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL (580: cmd 61, 620: cmd 59; identical 32-byte params).
+ * Stock EnableVblankSemControl() ignores dispHandle, resolves surfaceHandle in the device's
+ * namespace and requires an 8-byte aligned NvKmsVblankSemControlData inside plane 0, then arms
+ * per-head vblank callbacks. On this headless device no head ever produces a vblank, so (as with
+ * stock on heads that never scan out) the semaphore data is never written.
+ */
+static long nv_rs_modeset_enable_vblank_sem_control(struct nv_rs_modeset_file *f,
+						    const struct nv_rs_kms_ioctl_params *p)
 {
 	struct {
 		u32 device_handle;
 		u32 disp_handle;
 		u32 surface_handle;
 		u32 pad;
-		u64 offset;
-		u32 reply_handle;
-		u32 reply_pad;
+		u64 surface_offset;
 	} req;
 	struct nv_rs_kms_vblank_sem_slot *slot = NULL;
 	u32 i, h = 0;
+	int rc;
 
-	if (!p->address || p->size != NV_RS_KMS_ENABLE_VBLANK_SEM_620_SIZE)
+	if (!p->address || p->size != NV_RS_KMS_ENABLE_VBLANK_SEM_CONTROL_SIZE)
 		return -EINVAL;
 	if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
 
+	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	if (!nv_rs_modeset_find_device_locked(f, req.device_handle) || req.surface_handle == 0) {
-		mutex_unlock(&f->lock);
-		return -EINVAL;
+	if (!nv_rs_modeset_find_device_locked(f, req.device_handle)) {
+		rc = -EINVAL;
+		goto out_unlock;
 	}
+	rc = nv_rs_nvkms_validate_vblank_sem_control_surface((u64)(uintptr_t)f,
+							     req.device_handle,
+							     req.surface_handle,
+							     req.surface_offset);
+	if (rc)
+		goto out_unlock;
 	for (i = 0; i < NV_RS_KMS_MAX_VBLANK_SEMS_PER_FILE; i++) {
 		if (!f->vblank_sems[i].in_use) {
 			slot = &f->vblank_sems[i];
@@ -3340,8 +3374,8 @@ static long nv_rs_modeset_enable_vblank_sem_control_620(struct nv_rs_modeset_fil
 		}
 	}
 	if (!slot) {
-		mutex_unlock(&f->lock);
-		return -ENOSPC;
+		rc = -ENOSPC;
+		goto out_unlock;
 	}
 	h = f->next_vblank_sem_handle++;
 	if (h == 0)
@@ -3351,9 +3385,14 @@ static long nv_rs_modeset_enable_vblank_sem_control_620(struct nv_rs_modeset_fil
 	slot->disp_handle = req.disp_handle;
 	slot->surface_handle = req.surface_handle;
 	slot->sem_handle = h;
+out_unlock:
 	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (rc)
+		return rc;
 
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 0x18u, &h, sizeof(h))) {
+	/* NvKmsEnableVblankSemControlReply.vblankSemControlHandle at params +24. */
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &h, sizeof(h))) {
 		mutex_lock(&f->lock);
 		if (slot->in_use && slot->sem_handle == h)
 			memset(slot, 0, sizeof(*slot));
@@ -3363,8 +3402,12 @@ static long nv_rs_modeset_enable_vblank_sem_control_620(struct nv_rs_modeset_fil
 	return 0;
 }
 
-static long nv_rs_modeset_disable_vblank_sem_control_620(struct nv_rs_modeset_file *f,
-							 const struct nv_rs_kms_ioctl_params *p)
+/*
+ * NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL (580: cmd 62, 620: cmd 60; 16-byte params).
+ * Stock DisableVblankSemControl() fails for an unknown device or vblankSemControlHandle.
+ */
+static long nv_rs_modeset_disable_vblank_sem_control(struct nv_rs_modeset_file *f,
+						     const struct nv_rs_kms_ioctl_params *p)
 {
 	struct {
 		u32 device_handle;
@@ -3372,28 +3415,28 @@ static long nv_rs_modeset_disable_vblank_sem_control_620(struct nv_rs_modeset_fi
 		u32 sem_handle;
 		u32 pad;
 	} req;
+	long rc = -EINVAL;
 	u32 i;
 
-	if (!p->address || p->size != NV_RS_KMS_DISABLE_VBLANK_SEM_620_SIZE)
+	if (!p->address || p->size != NV_RS_KMS_DISABLE_VBLANK_SEM_CONTROL_SIZE)
 		return -EINVAL;
 	if (copy_from_user(&req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
 		return -EFAULT;
 
 	mutex_lock(&f->lock);
-	if (!nv_rs_modeset_find_device_locked(f, req.device_handle)) {
-		mutex_unlock(&f->lock);
-		return -EINVAL;
-	}
-	for (i = 0; i < NV_RS_KMS_MAX_VBLANK_SEMS_PER_FILE; i++) {
-		if (f->vblank_sems[i].in_use &&
-		    f->vblank_sems[i].device_handle == req.device_handle &&
-		    f->vblank_sems[i].sem_handle == req.sem_handle) {
-			memset(&f->vblank_sems[i], 0, sizeof(f->vblank_sems[i]));
-			break;
+	if (nv_rs_modeset_find_device_locked(f, req.device_handle)) {
+		for (i = 0; i < NV_RS_KMS_MAX_VBLANK_SEMS_PER_FILE; i++) {
+			if (f->vblank_sems[i].in_use &&
+			    f->vblank_sems[i].device_handle == req.device_handle &&
+			    f->vblank_sems[i].sem_handle == req.sem_handle) {
+				memset(&f->vblank_sems[i], 0, sizeof(f->vblank_sems[i]));
+				rc = 0;
+				break;
+			}
 		}
 	}
 	mutex_unlock(&f->lock);
-	return 0;
+	return rc;
 }
 
 static long nv_rs_modeset_headless_disp_cmd(struct nv_rs_modeset_file *f,
@@ -3440,13 +3483,10 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		 p.cmd, p.size, f->is_r620 ? 1u : 0u);
 	dispatch_cmd = p.cmd;
 	if (f->is_r620) {
-		if (p.cmd == 59u)
-			return nv_rs_modeset_enable_vblank_sem_control_620(f, &p);
-		if (p.cmd == 60u)
-			return nv_rs_modeset_disable_vblank_sem_control_620(f, &p);
-		/* 620.73.04 removed CHECK_LUT_NOTIFIER (old 580 cmd 13), shifting cmds >= 13 by -1. */
-		if (p.cmd >= 13u && p.cmd <= 64u)
-			dispatch_cmd = p.cmd + 1u;
+		/* Exact 620.73.04 -> 580.178.04 NvKmsIoctlCommand mapping (nvkms-api.h of both). */
+		dispatch_cmd = nv_rs_nvkms_r620_cmd_to_580(p.cmd);
+		if (dispatch_cmd == U32_MAX)
+			return nv_rs_modeset_headless_disp_cmd(f, &p);
 	}
 	switch (dispatch_cmd) {
 	case NV_RS_KMS_CMD_ALLOC_DEVICE:
@@ -3483,6 +3523,10 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd,
 		return nv_rs_modeset_alloc_swap_group(f, &p);
 	case NV_RS_KMS_CMD_FREE_SWAP_GROUP:
 		return nv_rs_modeset_free_swap_group(f, &p);
+	case NV_RS_KMS_CMD_ENABLE_VBLANK_SEM_CONTROL:
+		return nv_rs_modeset_enable_vblank_sem_control(f, &p);
+	case NV_RS_KMS_CMD_DISABLE_VBLANK_SEM_CONTROL:
+		return nv_rs_modeset_disable_vblank_sem_control(f, &p);
 	default:
 		return nv_rs_modeset_headless_disp_cmd(f, &p);
 	}

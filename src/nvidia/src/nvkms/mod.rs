@@ -53,6 +53,46 @@ pub const fn param_size_620(cmd: u32) -> u32 {
     }
 }
 
+/// Returned by [`r620_cmd_to_580`] for a 620.73.04 command with no 580.178.04 equivalent.
+pub const NVKMS_CMD_NONE: u32 = u32::MAX;
+
+/// Maps a 620.73.04 `enum NvKmsIoctlCommand` value to its 580.178.04 value (from both releases'
+/// `nvkms-api.h`). 620 removed `CHECK_LUT_NOTIFIER` (580: 13), `EXPORT_VRR_SEMAPHORE_SURFACE`
+/// (580: 56) and `VRR_SIGNAL_SEMAPHORE` (580: 64), and appended
+/// `REGISTER_VBLANK_INTR_CALLBACK` / `UNREGISTER_VBLANK_INTR_CALLBACK` (620: 63, 64).
+pub const fn r620_cmd_to_580(cmd: u32) -> u32 {
+    match cmd {
+        0..=12 => cmd,
+        13..=54 => cmd + 1,
+        55..=61 => cmd + 2,
+        62 => 65,
+        _ => NVKMS_CMD_NONE,
+    }
+}
+
+/// `sizeof(struct NvKmsVblankSemControlData)` (96 bytes in both 580.178.04 and 620.73.04).
+pub const VBLANK_SEM_CONTROL_DATA_SIZE: u64 = 96;
+
+/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` like stock `EnableVblankSemControl()` +
+/// `EnableVblankSemControlValidate()`: the surface must exist in the caller's handle namespace
+/// (`plane0_size` is its `planes[0].rmObjectSizeInBytes`), and `surfaceOffset` must be 8-byte
+/// aligned with the whole `NvKmsVblankSemControlData` inside plane 0.
+pub const fn validate_vblank_sem_control_surface(
+    plane0_size: Option<u64>,
+    surface_offset: u64,
+) -> Result<(), i32> {
+    let Some(size) = plane0_size else {
+        return Err(EINVAL);
+    };
+    if !surface_offset.is_multiple_of(8) {
+        return Err(EINVAL);
+    }
+    match surface_offset.checked_add(VBLANK_SEM_CONTROL_DATA_SIZE) {
+        Some(end) if end <= size => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
 /// Validates `NVKMS_IOCTL_ALLOC_DEVICE` (`cmd = 0`) request parameters.
 pub const fn validate_alloc_device(
     address: u64,
@@ -159,6 +199,19 @@ pub const fn validate_alloc_swap_group(
             return Err(EINVAL);
         }
         i += 1;
+    }
+    Ok(())
+}
+
+/// Validates 620.73.04 `NVKMS_IOCTL_ALLOC_SWAP_GROUP` (`cmd = 45`, 12 bytes): 620 replaced the
+/// per-subdevice `disp[8].headMask` with a single `headMask`. Same headless rule as 580.
+pub const fn validate_alloc_swap_group_620(
+    address: u64,
+    size: u32,
+    head_mask: u32,
+) -> Result<(), i32> {
+    if address == 0 || size != 12 || head_mask != 0 {
+        return Err(EINVAL);
     }
     Ok(())
 }
@@ -316,6 +369,7 @@ struct SurfaceEntry {
     owner_device_handle: u32,
     rm_device_id: u32,
     owner_surface_handle: u32,
+    plane0_size: u64,
     backing_token: u64,
     acquire_count: u16,
     grant_count: u16,
@@ -371,6 +425,7 @@ impl SurfaceRegistry {
                 owner_device_handle: 0,
                 rm_device_id: 0,
                 owner_surface_handle: 0,
+                plane0_size: 0,
                 backing_token: 0,
                 acquire_count: 0,
                 grant_count: 0,
@@ -567,6 +622,7 @@ impl SurfaceRegistry {
             owner_device_handle: device_handle,
             rm_device_id,
             owner_surface_handle: handle,
+            plane0_size,
             backing_token,
             acquire_count: 0,
             grant_count: 0,
@@ -800,6 +856,53 @@ impl SurfaceRegistry {
             surface_id: sid,
         };
         Ok(handle)
+    }
+
+    /// Returns the registered `planes[0].rmObjectSizeInBytes` of `surface_handle` in
+    /// `(file_id, device_handle)`'s handle namespace: a surface it registered, or one it acquired.
+    pub fn plane0_size(
+        &self,
+        file_id: u64,
+        device_handle: u32,
+        surface_handle: u32,
+    ) -> Option<u64> {
+        if file_id == 0 || device_handle == 0 || surface_handle == 0 {
+            return None;
+        }
+        let mut i = 0;
+        while i < MAX_SURFACES {
+            let s = &self.surfaces[i];
+            if s.in_use
+                && !s.orphaned
+                && s.owner_file_id == file_id
+                && s.owner_device_handle == device_handle
+                && s.owner_surface_handle == surface_handle
+            {
+                return Some(s.plane0_size);
+            }
+            i += 1;
+        }
+        let mut a = 0;
+        while a < MAX_SURFACE_ACQUIRES {
+            let e = &self.acquires[a];
+            if e.in_use
+                && e.acquirer_file_id == file_id
+                && e.acquirer_device_handle == device_handle
+                && e.acquirer_surface_handle == surface_handle
+            {
+                let mut j = 0;
+                while j < MAX_SURFACES {
+                    let s = &self.surfaces[j];
+                    if s.in_use && s.surface_id == e.surface_id {
+                        return Some(s.plane0_size);
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            a += 1;
+        }
+        None
     }
 
     /// Releases an acquired surface handle (`NVKMS_IOCTL_RELEASE_SURFACE`).
@@ -1208,5 +1311,73 @@ mod tests {
             reg.register(1, 1, 0, true, 25, 0, 0x80000, 0x100000, 0x80000, 2, 1, 0),
             Err(EINVAL)
         );
+    }
+
+    #[test]
+    fn r620_cmd_map_matches_both_releases() {
+        // 620 commands whose params struct changed size relative to 580 (nvkms-api.h of both).
+        const CHANGED: [u32; 12] = [0, 5, 6, 7, 8, 9, 14, 39, 40, 41, 45, 58];
+        for cmd in 0..65u32 {
+            let m = r620_cmd_to_580(cmd);
+            if cmd >= 63 {
+                assert_eq!(m, NVKMS_CMD_NONE, "620 cmd {cmd} is 620-only");
+                continue;
+            }
+            assert!(m < 66, "620 cmd {cmd} -> {m}");
+            // Size 0: no dispatch entry in stock 620 (3D Vision commands 34/35).
+            if !CHANGED.contains(&cmd) && param_size_620(cmd) != 0 {
+                assert_eq!(
+                    param_size_620(cmd),
+                    param_size_580(m),
+                    "620 cmd {cmd} -> 580 {m}"
+                );
+            }
+        }
+        assert_eq!(r620_cmd_to_580(13), 14); // IDLE_BASE_CHANNEL
+        assert_eq!(r620_cmd_to_580(16), 17); // REGISTER_SURFACE
+        assert_eq!(r620_cmd_to_580(45), 46); // ALLOC_SWAP_GROUP (12 B in 620, 40 B in 580)
+        assert_eq!(r620_cmd_to_580(55), 57); // ENABLE_VBLANK_SYNC_OBJECT
+        assert_eq!(r620_cmd_to_580(59), 61); // ENABLE_VBLANK_SEM_CONTROL
+        assert_eq!(r620_cmd_to_580(60), 62); // DISABLE_VBLANK_SEM_CONTROL
+        assert_eq!(r620_cmd_to_580(62), 65); // FRAMEBUFFER_CONSOLE_DISABLED
+        assert_eq!(r620_cmd_to_580(65), NVKMS_CMD_NONE);
+    }
+
+    #[test]
+    fn vblank_sem_control_surface_validation() {
+        assert_eq!(validate_vblank_sem_control_surface(None, 0), Err(EINVAL));
+        assert_eq!(validate_vblank_sem_control_surface(Some(96), 0), Ok(()));
+        assert_eq!(
+            validate_vblank_sem_control_surface(Some(95), 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vblank_sem_control_surface(Some(0x80000), 4),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vblank_sem_control_surface(Some(0x80000), 0x80000 - 96),
+            Ok(())
+        );
+        assert_eq!(
+            validate_vblank_sem_control_surface(Some(0x80000), 0x80000 - 88),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_vblank_sem_control_surface(Some(u64::MAX), u64::MAX - 7),
+            Err(EINVAL)
+        );
+
+        let mut reg = SurfaceRegistry::new();
+        let h = reg
+            .register(1, 1, 0, true, 25, 0, 0x80000, 0x80000, 0x80000, 1, 1, 0)
+            .unwrap();
+        assert_eq!(reg.plane0_size(1, 1, h), Some(0x80000));
+        assert_eq!(reg.plane0_size(1, 2, h), None);
+        assert_eq!(reg.plane0_size(2, 1, h), None);
+        assert_eq!(reg.plane0_size(1, 1, 0), None);
+        reg.grant(1, 1, h, 9).unwrap();
+        let acquired = reg.acquire(3, 1, 0, 9).unwrap();
+        assert_eq!(reg.plane0_size(3, 1, acquired), Some(0x80000));
     }
 }

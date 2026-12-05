@@ -1211,6 +1211,26 @@ pub extern "C" fn nv_rs_nvkms_param_size_620(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_620(cmd)
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: maps a 620.73.04 NVKMS command to its 580.178.04
+/// number (`u32::MAX` for 620-only commands).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_r620_cmd_to_580(cmd: u32) -> u32 {
+    nv_rs_core::nvkms::r620_cmd_to_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates 620.73.04 `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_alloc_swap_group_620(
+    address: u64,
+    size: u32,
+    head_mask: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_alloc_swap_group_620(address, size, head_mask) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_alloc_device(
@@ -1397,6 +1417,26 @@ pub unsafe extern "C" fn nv_rs_nvkms_ownership_release_file(file_id: u64) {
 
 static mut NVKMS_SURFACES: nv_rs_core::nvkms::SurfaceRegistry =
     nv_rs_core::nvkms::SurfaceRegistry::new();
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL`'s
+/// `(surfaceHandle, surfaceOffset)` against the caller's surface namespace. Caller holds the
+/// surface registry lock (`nv_rs_modeset_owner_lock`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_validate_vblank_sem_control_surface(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+    surface_offset: u64,
+) -> i32 {
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    match nv_rs_core::nvkms::validate_vblank_sem_control_surface(
+        reg.plane0_size(file_id, device_handle, surface_handle),
+        surface_offset,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: registers a surface (`NVKMS_IOCTL_REGISTER_SURFACE`).
 #[unsafe(no_mangle)]
