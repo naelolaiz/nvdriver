@@ -43,6 +43,10 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    /* Both under runtime_owner_lock: the worker has left module code paths that touch
+     * owner, and runtime_stop pinned the module for a worker that outlived its timeout. */
+    bool runtime_worker_done;
+    bool runtime_module_pinned;
     bool aer_recovering;
     bool runtime_gr_reset_req;
     int runtime_gr_reset_rc;
@@ -481,6 +485,8 @@ static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
 bool nv_rs_is_runtime_kthread(void)
 {
     int i;
+    if (!(current->flags & PF_KTHREAD))
+        return false;
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (READ_ONCE(nv_rs_runtime_tasks[i]) == current)
             return true;
@@ -526,6 +532,7 @@ static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
     int err = nv_rs_gpu_first_open(&owner->key);
+    bool pinned;
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -539,8 +546,14 @@ static int runtime_kthread_fn(void *data)
             break;
         }
     }
+    owner->runtime_worker_done = true;
+    pinned = owner->runtime_module_pinned;
     mutex_unlock(&runtime_owner_lock);
     complete(&owner->runtime_stopped);
+    /* runtime_stop gave up waiting and pinned the module for us: drop that pin without
+     * returning into module text. */
+    if (pinned)
+        module_put_and_kthread_exit(0);
     return 0;
 }
 
@@ -715,6 +728,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
+    owner->runtime_worker_done = false;
+    owner->runtime_module_pinned = false;
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
             slot = i;
@@ -798,19 +813,38 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
         complete(&owner->runtime_stop);
         stopped = wait_for_completion_timeout(&owner->runtime_stopped,
                                               msecs_to_jiffies(10000)) != 0;
-        if (stopped) {
-            if (task) {
+        if (!stopped) {
+            bool done, pinned = false;
+
+            /* The worker runs without its own module reference (#491), so it must not
+             * outlive the module text. Pin the module while it is live; once unload has
+             * begun that is impossible and the only safe choice is to keep waiting. */
+            mutex_lock(&runtime_owner_lock);
+            done = owner->runtime_worker_done;
+            if (!done && try_module_get(THIS_MODULE)) {
+                owner->runtime_module_pinned = true;
+                pinned = true;
+            }
+            mutex_unlock(&runtime_owner_lock);
+            if (pinned) {
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: runtime stop timed out after 10s; module pinned until the worker exits\n");
+            } else {
+                if (!done)
+                    dev_warn(nv_rs_pci_device(owner->pci),
+                             "nvidia_rs: runtime stop timed out after 10s during unload; waiting for the worker\n");
+                while (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                                    msecs_to_jiffies(10000)))
+                    dev_warn(nv_rs_pci_device(owner->pci),
+                             "nvidia_rs: still waiting for the runtime worker to exit\n");
+                stopped = true;
+            }
+        }
+        if (task) {
+            if (stopped)
                 kthread_stop(task);
-                put_task_struct(task);
-                WRITE_ONCE(owner->runtime_task, NULL);
-            }
-        } else {
-            dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
-            if (task) {
-                put_task_struct(task);
-                WRITE_ONCE(owner->runtime_task, NULL);
-            }
+            put_task_struct(task);
+            WRITE_ONCE(owner->runtime_task, NULL);
         }
         owner->runtime_parked = false;
         /* Only lift the admission veto once the worker has actually retired. */
