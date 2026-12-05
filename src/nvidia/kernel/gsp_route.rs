@@ -1223,6 +1223,7 @@ pub(crate) fn pre(
         0x2080_1201 if params.len() >= 32 => {
             return forward_gr_get_info_v1_gsp(
                 g,
+                None,
                 client,
                 object,
                 top,
@@ -1235,7 +1236,16 @@ pub(crate) fn pre(
         // Translate to inline V2 (`0x00801110` on Device, falling back to `0x20801228` on internal Subdevice).
         0x0080_1104 if params.len() >= 16 => {
             let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-            return forward_gr_get_info_v1_gsp(g, ic, is, top, params, None, nested);
+            return forward_gr_get_info_v1_gsp(
+                g,
+                Some((client, object)),
+                ic,
+                is,
+                top,
+                params,
+                None,
+                nested,
+            );
         }
         // NV0080_CTRL_CMD_GR_GET_CAPS (0x00801102): embedded user pointer `capsTbl` (23 bytes).
         // Translate to inline V2 (`0x00801109` on Device, falling back to `0x20801227` on internal Subdevice).
@@ -1359,45 +1369,15 @@ pub(crate) fn pre(
             return Some(0);
         }
         // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): embedded user pointer `gpuInfoList`.
-        // Translate to inline V2 (`0x20800102`, 564 bytes, 70 entries); zero-fill R620 indices >= 70.
+        // Translate to inline V2 (`0x20800102`, 564 bytes, 70 entries); zero-fill R620-only indices.
         0x2080_0101 if params.len() >= 16 => {
             let n = rd(params, 0) as usize;
             if n == 0 || n > 128 || nested.len() < n * 8 {
                 wr(top, 28, ST_INVALID_ARGUMENT);
                 return Some(0);
             }
-            let mut pos = 0usize;
-            let mut final_st = 0u32;
-            while pos < n {
-                let v2 = scratch(564);
-                let mut map = [0u8; 70];
-                let mut cnt = 0usize;
-                while pos < n && cnt < 70 {
-                    let idx = rd(nested, pos * 8);
-                    if idx < 70 {
-                        wr(v2, 4 + cnt * 8, idx);
-                        map[cnt] = pos as u8;
-                        cnt += 1;
-                    } else {
-                        wr(nested, pos * 8 + 4, 0);
-                    }
-                    pos += 1;
-                }
-                if cnt > 0 {
-                    wr(v2, 0, cnt as u32);
-                    let r = g.rm_control(client, object, 0x2080_0102, v2);
-                    if r == Ok(0) {
-                        for j in 0..cnt {
-                            let dst = map[j] as usize;
-                            wr(nested, dst * 8 + 4, rd(v2, 4 + j * 8 + 4));
-                        }
-                    } else {
-                        final_st = status(r);
-                        break;
-                    }
-                }
-            }
-            wr(top, 28, final_st);
+            let r = gpu_info_v2_batched(g, client, object, nested, n);
+            wr(top, 28, status(r));
             return Some(0);
         }
         // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): embedded user pointer `engineList` (u32[]).
@@ -1723,7 +1703,8 @@ fn forward_r620_resized_control(
     let result = match cmd {
         // NV2080_CTRL_CMD_GPU_GET_INFO_V2: 588 B (73 entries) <-> 564 B (70 entries).
         0x2080_0102 => forward_r620_gpu_info_v2(g, client, object, params),
-        // NV2080_CTRL_CMD_GPU_GET_NAME_STRING: 68 B (flags + 64 B) <-> 132 B (flags + 128 B).
+        // NV2080_CTRL_CMD_GPU_GET_NAME_STRING: 620 drops the UNICODE union member, leaving
+        // flags + ascii[64] (68 B) vs 580's flags + union { ascii[64]; unicode[64] } (132 B).
         0x2080_0110 => {
             let flags = rd(params, 0);
             let buf = scratch(132);
@@ -1741,27 +1722,35 @@ fn forward_r620_resized_control(
                 Ok(st) => Some(st),
             }
         }
-        // NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER:
-        // 10,264 B (512 * 20 B + 24 B tail @ 0x2800) <-> 9,240 B (512 * 18 B + 24 B tail @ 0x2400).
+        // NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER: 620 inserts `virtualDpcId` after `virtualGpcId`
+        // in each of the 512 `globalSmId` entries (18 B -> 20 B), which moves the tail:
+        //   580: entries @0, numSm @9216, numTpc @9218, grRouteInfo (input) @9224..9240
+        //   620: entries @0, numSm @10240, numTpc @10242, grRouteInfo (input) @10248..10264
+        // 580 GSP-RM does not report `virtualDpcId`; it is left 0.
         0x2080_121b => {
             let Ok(mut b) = crate::ga10x_mem::params(9240) else {
                 return Some(None);
             };
             let buf = &mut b.get()[..9240];
+            fw::copy(&mut buf[9224..9240], &params[10248..10264]);
             match g.rm_control(client, object, cmd, buf) {
                 Ok(0) => {
                     fw::zero(params);
                     for i in 0..512usize {
-                        fw::copy(&mut params[i * 20..i * 20 + 18], &buf[i * 18..i * 18 + 18]);
+                        let (s, d) = (i * 18, i * 20);
+                        fw::copy(&mut params[d..d + 10], &buf[s..s + 10]);
+                        fw::copy(&mut params[d + 12..d + 20], &buf[s + 10..s + 18]);
                     }
-                    fw::copy(&mut params[0x2800..0x2818], &buf[0x2400..0x2418]);
+                    fw::copy(&mut params[10240..10244], &buf[9216..9220]);
+                    fw::copy(&mut params[10248..10264], &buf[9224..9240]);
                     Some(0)
                 }
                 Ok(ST_NOT_SUPPORTED) | Err(_) => None,
                 Ok(st) => Some(st),
             }
         }
-        // NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2 / 0x0073_010c: 20 B <-> 16 B.
+        // NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE: 620 appends `staleSorIndex` (20 B <-> 16 B); it is only
+        // valid when the 620-only GOP_STALE_HEAD_NEEDS_CLEANUP flag is set, which 580 never reports.
         0x0073_010c => {
             let buf = scratch(16);
             fw::copy(buf, &params[..16]);
@@ -1775,7 +1764,8 @@ fn forward_r620_resized_control(
                 Ok(st) => Some(st),
             }
         }
-        // NV2081_CTRL_CMD_BINAPI / LICENSE_QUERY: 1,376 B <-> 992 B.
+        // NV2081 BINAPI 0x0108: 1,376 B <-> 992 B. Not in NVIDIA's public headers; this assumes
+        // 620 only appended fields after the 580 layout (unverified).
         0x2081_0108 => {
             let buf = scratch(992);
             fw::copy(buf, &params[..992]);
@@ -1789,48 +1779,59 @@ fn forward_r620_resized_control(
                 Ok(st) => Some(st),
             }
         }
-        // NV2080_CTRL_CMD_GPU_GET_ECC_STATUS: 1,824 B <-> 1,464 B.
-        // Preserve GSP-RM's ST_NOT_SUPPORTED (0x56) on GeForce cards without ECC so libcuda.so
-        // does not fall through to an incompatible size or fail cuInit.
+        // NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS: 620 has 45 ECC units (580: 36, same indices for
+        // 0..=0x23), so the trailing fields move with the array:
+        //   580: units[36] @0, bFatalPoisonError @1440, uncorrectableError @1441, flags @1444,
+        //        grRouteInfo (input) @1448..1464
+        //   620: units[45] @0, bFatalPoisonError @1800, uncorrectableError @1801, flags @1804,
+        //        grRouteInfo (input) @1808..1824
+        // 620-only units are reported zeroed. GSP-RM's 0x56 on GeForce (no ECC) is preserved so
+        // libcuda.so does not fall through to an incompatible size or fail cuInit.
         0x2080_012f => {
             let buf = scratch(1464);
-            fw::copy(buf, &params[..1464]);
+            fw::copy(&mut buf[1448..1464], &params[1808..1824]);
             match g.rm_control(client, object, cmd, buf) {
                 Ok(0) => {
                     fw::zero(params);
-                    fw::copy(&mut params[..1464], buf);
+                    fw::copy(&mut params[..1440], &buf[..1440]);
+                    params[1800] = buf[1440];
+                    params[1801] = buf[1441];
+                    fw::copy(&mut params[1804..1808], &buf[1444..1448]);
+                    fw::copy(&mut params[1808..1824], &buf[1448..1464]);
                     Some(0)
                 }
                 Ok(st) => Some(st),
                 Err(_) => None,
             }
         }
-        // NV2080_CTRL_CMD_GPU_019F (688 B <-> 220 B): forward 220 B to 580 GSP-RM.
+        // NV2080_CTRL_CMD_GPU_GET_SKYLINE_INFO: 9 x `NV2080_CTRL_GPU_SKYLINE_INFO`, whose
+        // `skylineVgpcSize[]` grows from 12 to 64 bytes in 620 (entry 24 B -> 76 B):
+        //   entry: skylineVgpcSize @0, singletonVgpcMask/maxInstances/computeSizeFlag @12 (580), @64 (620)
+        //   validEntries @216 (580), @684 (620)
         0x2080_019f => {
             let buf = scratch(220);
-            fw::copy(buf, &params[..220]);
             match g.rm_control(client, object, cmd, buf) {
                 Ok(0) => {
                     fw::zero(params);
-                    fw::copy(&mut params[..220], buf);
+                    for i in 0..9usize {
+                        let (s, d) = (i * 24, i * 76);
+                        fw::copy(&mut params[d..d + 12], &buf[s..s + 12]);
+                        fw::copy(&mut params[d + 64..d + 76], &buf[s + 12..s + 24]);
+                    }
+                    fw::copy(&mut params[684..688], &buf[216..220]);
                     Some(0)
                 }
                 Ok(ST_NOT_SUPPORTED) | Err(_) => None,
                 Ok(st) => Some(st),
             }
         }
-        // NV2080_CTRL_CMD_THERMAL_852F (844 B <-> 776 B): preserve GSP-RM status (0x56 on GeForce).
+        // NV2080 THERMAL 0x2f (844 B <-> 776 B): not in NVIDIA's public headers. Forward the GSP-RM
+        // status (0x56 on GeForce), but never copy data back through an unverified layout.
         0x2080_852f => {
             let buf = scratch(776);
-            fw::copy(buf, &params[..776]);
             match g.rm_control(client, object, cmd, buf) {
-                Ok(0) => {
-                    fw::zero(params);
-                    fw::copy(&mut params[..776], buf);
-                    Some(0)
-                }
+                Ok(0) | Err(_) => None,
                 Ok(st) => Some(st),
-                Err(_) => None,
             }
         }
         // Resized BOARDOBJGRP / multi-entry R620 structs whose internal strides changed in 620:
@@ -1848,8 +1849,57 @@ fn forward_r620_resized_control(
     Some(result)
 }
 
-/// Chunked R620 (588 B, up to 73 entries) -> 580 (564 B, up to 70 entries) adapter for
-/// `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`0x2080_0102`), with per-entry fallback for R620-only indices.
+/// Number of `NV2080_CTRL_GPU_INFO_INDEX_*` values defined by 580.178.04 (`0x00..=0x45`).
+/// 620.73.04 adds `0x46..=0x48`, which 580 GSP-RM rejects.
+const GPU_INFO_INDEX_COUNT_580: u32 = 0x46;
+/// `NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE` in 580.178.04 (73 in 620.73.04).
+const GPU_INFO_MAX_LIST_580: usize = 70;
+
+/// Runs the first `n` `{ index, data }` entries of `list` through 580 GSP-RM
+/// `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`0x2080_0102`) in batches of at most 70 entries.
+/// Indices 580 does not define are zero-filled instead of failing the whole batch.
+/// Returns the first non-zero GSP-RM result, or `Ok(0)`.
+#[inline(never)]
+fn gpu_info_v2_batched(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    list: &mut [u8],
+    n: usize,
+) -> Result<u32, i32> {
+    let mut pos = 0usize;
+    while pos < n {
+        let v2 = scratch(564);
+        let mut map = [0u8; GPU_INFO_MAX_LIST_580];
+        let mut cnt = 0usize;
+        while pos < n && cnt < GPU_INFO_MAX_LIST_580 {
+            let idx = rd(list, pos * 8);
+            if idx < GPU_INFO_INDEX_COUNT_580 {
+                wr(v2, 4 + cnt * 8, idx);
+                map[cnt] = pos as u8;
+                cnt += 1;
+            } else {
+                wr(list, pos * 8 + 4, 0);
+            }
+            pos += 1;
+        }
+        if cnt == 0 {
+            continue;
+        }
+        wr(v2, 0, cnt as u32);
+        let r = g.rm_control(client, object, 0x2080_0102, v2);
+        if r != Ok(0) {
+            return r;
+        }
+        for j in 0..cnt {
+            wr(list, map[j] as usize * 8 + 4, rd(v2, 8 + j * 8));
+        }
+    }
+    Ok(0)
+}
+
+/// R620 (588 B, up to 73 entries) -> 580 (564 B, up to 70 entries) adapter for
+/// `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`0x2080_0102`).
 #[inline(never)]
 fn forward_r620_gpu_info_v2(
     g: &mut Ga10xGpu,
@@ -1861,47 +1911,10 @@ fn forward_r620_gpu_info_v2(
     if count == 0 || count > 73 {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let mut start = 0usize;
-    while start < count {
-        let n = (count - start).min(70);
-        let buf = scratch(564);
-        wr(buf, 0, n as u32);
-        fw::copy(
-            &mut buf[4..4 + n * 8],
-            &params[4 + start * 8..4 + (start + n) * 8],
-        );
-        match g.rm_control(client, object, 0x2080_0102, buf) {
-            Ok(0) => {
-                fw::copy(
-                    &mut params[4 + start * 8..4 + (start + n) * 8],
-                    &buf[4..4 + n * 8],
-                );
-            }
-            Ok(ST_INVALID_ARGUMENT) => {
-                // Retry one entry at a time so an R620-only GPU info index (>= 0x44)
-                // does not fail the entire batch of valid 580 indices.
-                for i in start..start + n {
-                    let idx = rd(params, 4 + i * 8);
-                    let one = scratch(564);
-                    wr(one, 0, 1);
-                    wr(one, 4, idx);
-                    wr(one, 8, 0);
-                    match g.rm_control(client, object, 0x2080_0102, one) {
-                        Ok(0) => wr(params, 8 + i * 8, rd(one, 8)),
-                        Ok(ST_INVALID_ARGUMENT) if (idx & 0x7fff_ffff) >= 0x44 => {
-                            wr(params, 8 + i * 8, 0);
-                        }
-                        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
-                        Ok(st) => return Some(st),
-                    }
-                }
-            }
-            Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
-            Ok(st) => return Some(st),
-        }
-        start += n;
+    match gpu_info_v2_batched(g, client, object, &mut params[4..4 + count * 8], count) {
+        Ok(ST_NOT_SUPPORTED) | Err(_) => None,
+        Ok(st) => Some(st),
     }
-    Some(0)
 }
 
 /// Translates deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16 B + nested
@@ -2068,12 +2081,16 @@ fn dev_get_caps_v1_gsp(
 }
 
 /// Translates `NV2080_CTRL_CMD_GR_GET_INFO` (`0x2080_1201`) and `NV0080_CTRL_CMD_GR_GET_INFO`
-/// (`0x0080_1104`) through 580 GSP-RM `0x2080_1228` (`GR_GET_INFO_V2`, max 58 entries).
+/// (`0x0080_1104`) through 580 GSP-RM `GR_GET_INFO_V2` (max 58 entries). When `device` is set,
+/// each batch is first tried as `0x0080_1110` on that Device and falls back to `0x2080_1228` on
+/// the subdevice on `NV_ERR_NOT_SUPPORTED`.
 /// R620 (`620.73.04`) `libcuda.so.1` passes 63 entries (`0..62`); indices `< 58` are forwarded in
 /// `<= 58`-entry batches to GSP-RM and R620-only indices `>= 58` are zero-filled.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn forward_gr_get_info_v1_gsp(
     g: &mut Ga10xGpu,
+    device: Option<(u32, u32)>,
     sub_client: u32,
     sub_object: u32,
     top: &mut [u8],
@@ -2108,7 +2125,13 @@ fn forward_gr_get_info_v1_gsp(
             if let Some(ri) = route_info {
                 fw::copy(&mut v2[472..488], ri);
             }
-            let r = g.rm_control(sub_client, sub_object, 0x2080_1228, v2);
+            let mut r = match device {
+                Some((dc, dobj)) => g.rm_control(dc, dobj, 0x0080_1110, v2),
+                None => g.rm_control(sub_client, sub_object, 0x2080_1228, v2),
+            };
+            if device.is_some() && r == Ok(ST_NOT_SUPPORTED) {
+                r = g.rm_control(sub_client, sub_object, 0x2080_1228, v2);
+            }
             if r == Ok(0) {
                 for j in 0..cnt {
                     let dst = map[j] as usize;
@@ -2140,7 +2163,7 @@ fn dev_gr_get_info_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    forward_gr_get_info_v1_gsp(g, sub_client, sub_object, top, params, None, nested)
+    forward_gr_get_info_v1_gsp(g, None, sub_client, sub_object, top, params, None, nested)
 }
 
 /// Translates v1 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B + optional `u32[n]`)
