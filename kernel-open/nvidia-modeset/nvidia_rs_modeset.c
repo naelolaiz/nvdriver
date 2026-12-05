@@ -3574,9 +3574,17 @@ static struct miscdevice nv_rs_modeset_compat_misc = {
 
 static bool nv_rs_modeset_compat_registered;
 
-struct nv_rs_modeset_rm_ops_layout {
+/*
+ * Kernel-side mirror of `NvModesetRmOps` (`src/nvidia/src/gpu/display.rs`,
+ * `#[repr(C)]`): one pointer, the one-byte `system_info` padded to eight bytes,
+ * then seven pointers. Stock `nvidia-modeset` puts its own NUL-terminated
+ * version string in `version_string` before calling `nvidia_get_rm_ops()`, and
+ * the handshake rejects a NULL version pointer with NV_ERR_INVALID_ARGUMENT.
+ */
+struct nv_rs_modeset_rm_ops {
 	unsigned long version_string;
-	u8 system_info[8];
+	u8 system_info;
+	u8 system_info_pad[7];
 	unsigned long alloc_stack;
 	unsigned long free_stack;
 	unsigned long enumerate_gpus;
@@ -3586,20 +3594,33 @@ struct nv_rs_modeset_rm_ops_layout {
 	unsigned long set_callbacks;
 };
 
+/* Must equal NV_MODESET_VERSION_STRING in src/nvidia/src/gpu/display.rs. This
+ * module supplies its own string like stock nvidia-modeset does, so a version
+ * mismatch on the other side is still reported (0xffff) instead of being
+ * masked by asking nvidia_rs.ko for the string it is about to compare against.
+ */
 static const char nv_rs_modeset_version[] = "580.178.04";
-static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
 
 static int __init nv_rs_modeset_init(void)
 {
+	struct nv_rs_modeset_rm_ops rm_ops;
 	int ret;
-	u32 ops_st;
+	u32 st;
 
-	/* Verify RM ops handshake with nvidia_rs.ko & register hotplug/PM callbacks (#466). */
-	memset(&nv_rs_rm_ops, 0, sizeof(nv_rs_rm_ops));
-	nv_rs_rm_ops.version_string = (unsigned long)nv_rs_modeset_version;
-	ops_st = nv_rs_modeset_get_rm_ops(&nv_rs_rm_ops);
-	if (ops_st != 0)
-		pr_warn("nvidia_rs_modeset: nv_rs_modeset_get_rm_ops returned 0x%x\n", ops_st);
+	/* RM ops handshake with nvidia_rs.ko (#466); matches the compile-time assertion in
+	 * gpu/display.rs. A failed handshake is fatal, as in stock init, instead of
+	 * registering device nodes that can never start KMS. */
+	BUILD_BUG_ON(sizeof(rm_ops) != 72);
+	memset(&rm_ops, 0, sizeof(rm_ops));
+	rm_ops.version_string = (unsigned long)nv_rs_modeset_version;
+	st = nv_rs_modeset_get_rm_ops(&rm_ops);
+	if (st != 0) {
+		pr_err("nvidia_rs_modeset: RM ops handshake failed (0x%x), refusing to load\n", st);
+		return -EINVAL;
+	}
+	pr_info("nvidia_rs_modeset: RM ops handshake complete (%s)\n", nv_rs_modeset_version);
+
+	/* Register hotplug/PM callbacks. */
 	nv_rs_kms_wq = alloc_workqueue("nv_rs_kms_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
 	if (!nv_rs_kms_wq)
 		return -ENOMEM;
