@@ -3502,8 +3502,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
         // Run SEC2 HS Booter Load on Turing (TU10x/TU11x), GA100, GA10x, and AD10x when
         // booter_load firmware is present so SEC2 establishes WPR2 before GSP boots (#74).
-        // Fall back to the bundled booter_load image when no external file is staged.
+        // Fall back to the bundled booter_load image when no external file is staged. Only
+        // 580.178.04 booters are bundled, so the fallback is limited to the R580 GSP-RM ABI.
         let booter_bytes = loaded_booter.as_ref().map(|fw| fw.bytes()).or_else(|| {
+            if !matches!(gsp_abi(), GspAbiVersion::R580) {
+                return None;
+            }
             nv_rs_core::gpu::gsp_ucode::booters_for(
                 fw_family,
                 nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04,
